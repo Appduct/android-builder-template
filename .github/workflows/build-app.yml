@@ -219,6 +219,15 @@ jobs:
           EXTERNAL_LINKS_IN_APP="$(jq_get "$EF" '.external_links_in_app')"; [ -z "$EXTERNAL_LINKS_IN_APP" ] && EXTERNAL_LINKS_IN_APP="true"
           BIOMETRIC_ENABLED="$(jq_get "$EF" '.biometric_login')"; [ -z "$BIOMETRIC_ENABLED" ] && BIOMETRIC_ENABLED="false"
           BATTERY_OPTIMIZATION="$(jq_get "$EF" '.battery_optimization')"; [ -z "$BATTERY_OPTIMIZATION" ] && BATTERY_OPTIMIZATION="false"
+          TV_ENABLED="$(jq_get "$EF" '.google_tv')"; [ "$TV_ENABLED" = "true" ] || TV_ENABLED="false"
+          # TV declarations are opt-in; phone/tablet launch remains available in both modes.
+          if [ "$TV_ENABLED" = "true" ]; then
+            TV_FEATURE='<uses-feature android:name="android.software.leanback" android:required="false" />'
+            TV_BANNER='android:banner="@drawable/tv_banner"'
+            TV_LAUNCHER='<category android:name="android.intent.category.LEANBACK_LAUNCHER" />'
+          else
+            TV_FEATURE=''; TV_BANNER=''; TV_LAUNCHER=''
+          fi
           ADMOB_APP_OPEN_ENABLED="$(jq_get "$EF" '.admob_app_open_enabled')"; [ -z "$ADMOB_APP_OPEN_ENABLED" ] && ADMOB_APP_OPEN_ENABLED="false"
           ADMOB_APP_OPEN_ID="$(jq_get "$EF" '.admob_app_open_id')"; [ -z "$ADMOB_APP_OPEN_ID" ] && ADMOB_APP_OPEN_ID="none"
           ADMOB_INTERSTITIAL_INTERVAL="$(jq_get "$EF" '.admob_interstitial_interval')"; [ -z "$ADMOB_INTERSTITIAL_INTERVAL" ] && ADMOB_INTERSTITIAL_INTERVAL="3"
@@ -282,6 +291,10 @@ jobs:
             sed -i "s|%%OFFLINE_MODE%%|${OFFLINE_MODE}|g" "$file"
             sed -i "s|%%KEEP_ALIVE_ENABLED%%|${KEEP_ALIVE_ENABLED}|g" "$file"
             sed -i "s|%%BATTERY_OPTIMIZATION%%|${BATTERY_OPTIMIZATION}|g" "$file"
+            sed -i "s|%%TV_ENABLED%%|${TV_ENABLED}|g" "$file"
+            sed -i "s|%%TV_FEATURE%%|${TV_FEATURE}|g" "$file"
+            sed -i "s|%%TV_BANNER%%|${TV_BANNER}|g" "$file"
+            sed -i "s|%%TV_LAUNCHER%%|${TV_LAUNCHER}|g" "$file"
             sed -i "s|%%DEVICE_NAVIGATION%%|${DEVICE_NAVIGATION}|g" "$file"
             sed -i "s|%%LANDING_ENABLED%%|${LANDING_ENABLED}|g" "$file"
             sed -i "s|%%LANDING_LAYOUT%%|${LANDING_LAYOUT}|g" "$file"
