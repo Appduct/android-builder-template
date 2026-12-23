@@ -1994,6 +1994,8 @@ class MainActivity : AppCompatActivity() {
     // ---- Android TV / leanback support -------------------------------------------
     /** True on Android TV, Google TV, or any device driven without a touchscreen. */
     private val isTelevision: Boolean by lazy {
+        val tvSupportEnabled = %%TV_ENABLED%%
+        if (!tvSupportEnabled) return@lazy false
         try {
             val ui = getSystemService(android.content.Context.UI_MODE_SERVICE) as android.app.UiModeManager
             ui.currentModeType == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
