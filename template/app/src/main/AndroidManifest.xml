@@ -42,9 +42,7 @@
     <uses-feature android:name="android.hardware.wifi" android:required="false" />
     <uses-feature android:name="android.hardware.fingerprint" android:required="false" />
     <uses-feature android:name="android.hardware.faketouch" android:required="false" />
-    <!-- Android TV: declaring leanback as optional makes the app installable and
-         launchable on TV while still shipping to phones/tablets. -->
-    <uses-feature android:name="android.software.leanback" android:required="false" />
+    %%TV_FEATURE%%
 
 
     <queries>
@@ -93,7 +91,7 @@
         android:icon="@mipmap/ic_launcher"
         android:label="%%APP_NAME%%"
         android:roundIcon="@mipmap/ic_launcher_round"
-        android:banner="@drawable/tv_banner"
+        %%TV_BANNER%%
         android:supportsRtl="true"
         android:theme="@style/AppTheme"
         android:usesCleartextTraffic="true"
@@ -116,8 +114,7 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
-                <!-- Makes the app appear on the Android TV / Google TV home row. -->
-                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+                %%TV_LAUNCHER%%
             </intent-filter>
         </activity>
         <provider
