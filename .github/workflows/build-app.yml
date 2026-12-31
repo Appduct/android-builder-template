@@ -229,18 +229,18 @@ jobs:
             TV_FEATURE=''; TV_BANNER=''; TV_LAUNCHER=''
           fi
           SHARE_EF="$EF"
-          if [ -n "${GITHUB_EVENT_PATH:-}" ] && [ -f "$GITHUB_EVENT_PATH" ]; then
-            SHARE_EF="$(jq -r '.inputs.extra_features_json // "{}"' "$GITHUB_EVENT_PATH" 2>/dev/null || echo '{}')"
-          fi
-          SHARE_TARGET_ENABLED="$(jq_get "$SHARE_EF" '.share_target')"; [ "$SHARE_TARGET_ENABLED" = "true" ] || SHARE_TARGET_ENABLED="false"
-          SHARE_TARGET_PATH_RAW="$(jq_get "$SHARE_EF" '.share_target_path')"
-          SHARE_TARGET_PATH=""
+          SHARE_TARGET_PARSED="$(EF_FALLBACK="$SHARE_EF" python3 -c "import json,os,urllib.parse; ev=os.environ.get('GITHUB_EVENT_PATH',''); evd=(json.load(open(ev,encoding='utf-8')) if ev and os.path.isfile(ev) else {}); cand=((evd.get('inputs') or {}).get('extra_features_json') if isinstance(evd,dict) else None); raw=(cand if cand is not None and str(cand).strip()!='' else (os.environ.get('EF_FALLBACK','') or '{}')); ef=(raw if isinstance(raw,dict) else json.loads(raw)); ef=(ef if isinstance(ef,dict) else {}); st=ef.get('share_target'); en=('true' if st is True or str(st).strip()=='true' else 'false'); p=(str(ef.get('share_target_path') or '').strip() if en=='true' else ''); base=p.split('?',1)[0].split('#',1)[0]; dec=(urllib.parse.unquote(base) if p else ''); ok=bool(p) and len(p)<=200 and p.startswith('/') and not p.startswith('//') and chr(92) not in p and all(ord(c)>=32 and ord(c)!=127 and not c.isspace() and c not in '\x22\x27\x60<>' for c in p) and ':' not in base and ':' not in dec and '..' not in base.split('/') and '..' not in dec.split('/'); print(en); print(p if ok else '')" 2>/dev/null || printf 'false\n\n')"
+          SHARE_TARGET_ENABLED="$(printf '%s\n' "$SHARE_TARGET_PARSED" | sed -n '1p')"
+          SHARE_TARGET_PATH="$(printf '%s\n' "$SHARE_TARGET_PARSED" | sed -n '2p')"
+          [ "$SHARE_TARGET_ENABLED" = "true" ] || SHARE_TARGET_ENABLED="false"
           # Incoming share intent filters are opt-in; never add broad media read permissions.
           if [ "$SHARE_TARGET_ENABLED" = "true" ]; then
-            SHARE_TARGET_PATH="$(SHARE_TARGET_PATH_RAW="$SHARE_TARGET_PATH_RAW" python3 -c "import os,urllib.parse; p=os.environ.get('SHARE_TARGET_PATH_RAW','').strip(); base=p.split('?',1)[0].split('#',1)[0]; dec=urllib.parse.unquote(base); ok=bool(p) and len(p)<=200 and p.startswith('/') and not p.startswith('//') and chr(92) not in p and all(ord(c)>=32 and ord(c)!=127 and not c.isspace() and c not in '\x22\x27\x60<>' for c in p) and ':' not in base and ':' not in dec and '..' not in base.split('/') and '..' not in dec.split('/'); print(p if ok else '')")"
             SHARE_TARGET_FILTERS='<intent-filter><action android:name="android.intent.action.SEND" /><category android:name="android.intent.category.DEFAULT" /><data android:mimeType="text/plain" /></intent-filter><intent-filter><action android:name="android.intent.action.SEND" /><category android:name="android.intent.category.DEFAULT" /><data android:mimeType="image/*" /></intent-filter><intent-filter><action android:name="android.intent.action.SEND_MULTIPLE" /><category android:name="android.intent.category.DEFAULT" /><data android:mimeType="image/*" /></intent-filter>'
+            echo "📤 Share Target enabled (path=${SHARE_TARGET_PATH:-/})"
           else
+            SHARE_TARGET_PATH=''
             SHARE_TARGET_FILTERS=''
+            echo "ℹ️ Share Target disabled"
           fi
           ADMOB_APP_OPEN_ENABLED="$(jq_get "$EF" '.admob_app_open_enabled')"; [ -z "$ADMOB_APP_OPEN_ENABLED" ] && ADMOB_APP_OPEN_ENABLED="false"
           ADMOB_APP_OPEN_ID="$(jq_get "$EF" '.admob_app_open_id')"; [ -z "$ADMOB_APP_OPEN_ID" ] && ADMOB_APP_OPEN_ID="none"
@@ -427,6 +427,45 @@ jobs:
             exit 1
           fi
           echo "🎉 All AdMob IDs successfully injected."
+
+      - name: Verify Share Target injection
+        env:
+          EXTRA_FEATURES_JSON: ${{ inputs.extra_features_json }}
+        run: |
+          set -e
+          ST_ENABLED="$(python3 -c "import json,os; ev=os.environ.get('GITHUB_EVENT_PATH',''); evd=(json.load(open(ev,encoding='utf-8')) if ev and os.path.isfile(ev) else {}); cand=((evd.get('inputs') or {}).get('extra_features_json') if isinstance(evd,dict) else None); raw=(cand if cand is not None and str(cand).strip()!='' else (os.environ.get('EXTRA_FEATURES_JSON','') or '{}')); ef=(raw if isinstance(raw,dict) else json.loads(raw)); st=(ef.get('share_target') if isinstance(ef,dict) else None); print('true' if st is True or str(st).strip()=='true' else 'false')" 2>/dev/null || echo 'false')"
+          if [ "$ST_ENABLED" != "true" ]; then
+            echo "ℹ️ Share Target disabled; skipping verification."
+            exit 0
+          fi
+          echo "🔍 Verifying Share Target intent filters and native handler..."
+          MANIFEST="build-output/app/src/main/AndroidManifest.xml"
+          MAIN_ACT=$(find build-output/app/src/main/java -name MainActivity.kt | head -n1)
+          FAIL=0
+          if grep -RInE '%%SHARE_TARGET_[A-Z_]+%%' build-output/app/src/main 2>/dev/null; then
+            echo "❌ Found unsubstituted Share Target placeholders above"; FAIL=1
+          fi
+          for token in 'android.intent.action.SEND' 'android.intent.action.SEND_MULTIPLE' 'android.intent.category.DEFAULT' 'android:mimeType="image/*"' 'android:mimeType="text/plain"'; do
+            if ! grep -Fq -- "$token" "$MANIFEST"; then
+              echo "❌ Manifest missing $token"; FAIL=1
+            fi
+          done
+          for perm in 'android.permission.READ_MEDIA_IMAGES' 'android.permission.READ_MEDIA_VIDEO' 'android.permission.READ_EXTERNAL_STORAGE'; do
+            if grep -Fq -- "$perm" "$MANIFEST"; then
+              echo "❌ Manifest must not declare $perm"; FAIL=1
+            fi
+          done
+          if [ -z "$MAIN_ACT" ] || [ ! -f "$MAIN_ACT" ]; then
+            echo "❌ MainActivity.kt not found"; FAIL=1
+          else
+            grep -Fq 'private val shareTargetEnabled: Boolean = true' "$MAIN_ACT" || { echo "❌ MainActivity shareTargetEnabled is not true"; FAIL=1; }
+            grep -Fq 'handleShareIntent' "$MAIN_ACT" || { echo "❌ MainActivity missing handleShareIntent"; FAIL=1; }
+          fi
+          if [ "$FAIL" -ne 0 ]; then
+            echo "Share Target verification failed: generated APK would be missing incoming share support." > /tmp/share_target_verify_error.log
+            exit 1
+          fi
+          echo "🎉 Share Target manifest filters and native handler verified."
 
 
       - name: Ensure Gradle wrapper
@@ -713,6 +752,8 @@ jobs:
             LOGS="$(tail -50 build-output/build.log 2>/dev/null || true)"
           elif [ -f /tmp/admob_verify_error.log ]; then
             LOGS="$(cat /tmp/admob_verify_error.log)"
+          elif [ -f /tmp/share_target_verify_error.log ]; then
+            LOGS="$(cat /tmp/share_target_verify_error.log)"
           elif [ -f /tmp/icon_convert_error.log ]; then
             LOGS="$(cat /tmp/icon_convert_error.log 2>/dev/null || true)"
           fi
