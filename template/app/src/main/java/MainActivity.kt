@@ -452,6 +452,7 @@ class MainActivity : AppCompatActivity() {
             try { getSharedPreferences("appduct_push", MODE_PRIVATE).registerOnSharedPreferenceChangeListener(pushTokenListener) } catch (_: Throwable) {}
         }
         handlePushIntent(intent)
+        handleShareIntent(intent)
     }
 
     // ---- Native push alerts -----------------------------------------------------
@@ -477,6 +478,7 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handlePushIntent(intent)
+        handleShareIntent(intent)
     }
 
     /** Open the page a tapped push alert points to, but only if it belongs to this app's site. */
@@ -485,6 +487,293 @@ class MainActivity : AppCompatActivity() {
         if (!url.startsWith("http") || isExternalHost(url) || !::webView.isInitialized) return
         intent?.removeExtra("appduct_push_url"); intent?.removeExtra("url")
         try { webView.loadUrl(url) } catch (_: Throwable) {}
+    }
+
+    // ---- Incoming Share Target --------------------------------------------------
+    private val shareTargetEnabled: Boolean = %%SHARE_TARGET_ENABLED%%
+    private val shareTargetPath: String = "%%SHARE_TARGET_PATH%%"
+    private val maxSharedImages = 10
+    private val maxSharedImageBytes = 8 * 1024 * 1024
+    private val maxSharedTotalBytes = 20 * 1024 * 1024
+    private val maxSharedTextChars = 32 * 1024
+    @Volatile private var pendingSharePayloadJson: String? = null
+    @Volatile private var pendingShareTargetUrl: String? = null
+    @Volatile private var pendingSharePreparing: Boolean = false
+    @Volatile private var pendingShareAwaitingNavigation: Boolean = false
+
+    private fun sanitizeShareTargetPath(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.length > 200) return "/"
+        if (!trimmed.startsWith("/") || trimmed.startsWith("//")) return "/"
+        if (trimmed.contains('\\')) return "/"
+        if (trimmed.any { it.code < 32 || it.code == 127 || it.isWhitespace() || it in "\"'`<>" }) return "/"
+        val basePath = trimmed.substringBefore('?').substringBefore('#')
+        val decodedBase = try { java.net.URLDecoder.decode(basePath, "UTF-8") } catch (_: Throwable) { return "/" }
+        if (basePath.contains(':') || decodedBase.contains(':')) return "/"
+        if (basePath.split('/').any { it == ".." } || decodedBase.split('/').any { it == ".." }) return "/"
+        return trimmed
+    }
+
+    private fun buildShareTargetUrl(): String? {
+        return try {
+            val base = Uri.parse(websiteUrl)
+            val scheme = (base.scheme ?: "").lowercase()
+            val authority = base.encodedAuthority ?: ""
+            if ((scheme != "http" && scheme != "https") || authority.isBlank()) return null
+            val path = sanitizeShareTargetPath(shareTargetPath)
+            val candidate = "$scheme://$authority$path"
+            val resolved = Uri.parse(candidate)
+            val resolvedScheme = (resolved.scheme ?: "").lowercase()
+            val resolvedHost = (resolved.host ?: "").lowercase().removePrefix("www.")
+            val baseHost = (base.host ?: "").lowercase().removePrefix("www.")
+            if (resolvedScheme != scheme || resolvedHost.isEmpty() || resolvedHost != baseHost || isExternalHost(candidate)) {
+                null
+            } else {
+                candidate
+            }
+        } catch (_: Throwable) { null }
+    }
+
+    private fun extractFirstHttpUrl(text: String): String {
+        return try {
+            val matcher = Regex("https?://[^\\s<>\"'\\)]+", RegexOption.IGNORE_CASE).find(text)
+            val candidate = matcher?.value ?: ""
+            if (candidate.startsWith("http://", ignoreCase = true) || candidate.startsWith("https://", ignoreCase = true)) {
+                candidate
+            } else ""
+        } catch (_: Throwable) { "" }
+    }
+
+    private fun clearShareIntent(target: Intent) {
+        try {
+            target.action = Intent.ACTION_MAIN
+            target.removeExtra(Intent.EXTRA_TEXT)
+            target.removeExtra(Intent.EXTRA_SUBJECT)
+            target.removeExtra(Intent.EXTRA_STREAM)
+            target.clipData = null
+            setIntent(Intent(target))
+        } catch (_: Throwable) {}
+    }
+
+    private fun clearIncomingShareCache() {
+        try {
+            val dir = java.io.File(cacheDir, "incoming_share")
+            if (dir.exists()) {
+                dir.listFiles()?.forEach { runCatching { it.delete() } }
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun readSharedImageUris(incoming: Intent): List<Uri> {
+        val result = ArrayList<Uri>()
+        fun addSafe(uri: Uri?) {
+            if (uri == null || result.size >= maxSharedImages) return
+            if ((uri.scheme ?: "").lowercase() != "content") return
+            if (result.none { it == uri }) result.add(uri)
+        }
+        try {
+            when (incoming.action) {
+                Intent.ACTION_SEND -> {
+                    val stream = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                        incoming.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        incoming.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+                    }
+                    addSafe(stream)
+                }
+                Intent.ACTION_SEND_MULTIPLE -> {
+                    val streams = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                        incoming.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        incoming.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                    }
+                    streams?.forEach { addSafe(it) }
+                }
+            }
+        } catch (_: Throwable) {}
+        try {
+            val clip = incoming.clipData
+            if (clip != null) {
+                for (i in 0 until clip.itemCount) {
+                    if (result.size >= maxSharedImages) break
+                    addSafe(clip.getItemAt(i)?.uri)
+                }
+            }
+        } catch (_: Throwable) {}
+        return result
+    }
+
+    private fun safeSharedDisplayName(uri: Uri, mimeType: String, index: Int): String {
+        val fallbackExt = when (mimeType.lowercase()) {
+            "image/png" -> "png"
+            "image/webp" -> "webp"
+            "image/gif" -> "gif"
+            "image/heic" -> "heic"
+            "image/heif" -> "heif"
+            else -> "jpg"
+        }
+        val fallback = "shared_image_${index + 1}.$fallbackExt"
+        return try {
+            var raw: String? = null
+            contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val col = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    if (col >= 0) raw = cursor.getString(col)
+                }
+            }
+            val cleaned = (raw ?: "")
+                .substringAfterLast('/')
+                .substringAfterLast('\\')
+                .replace("..", "")
+                .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                .trim('_', '.')
+                .take(100)
+            if (cleaned.isNotEmpty()) cleaned else fallback
+        } catch (_: Throwable) { fallback }
+    }
+
+    private fun copySharedImageToPayload(uri: Uri, index: Int, remainingBytes: Int): org.json.JSONObject? {
+        if ((uri.scheme ?: "").lowercase() != "content" || remainingBytes <= 0) return null
+        val mimeType = try { contentResolver.getType(uri) ?: "" } catch (_: Throwable) { "" }
+        if (!mimeType.lowercase().startsWith("image/")) return null
+
+        val shareDir = java.io.File(cacheDir, "incoming_share")
+        if (!shareDir.exists()) shareDir.mkdirs()
+        val canonicalBase = shareDir.canonicalPath + java.io.File.separator
+        val tempFile = java.io.File(shareDir, "${java.util.UUID.randomUUID()}.tmp")
+        if (!tempFile.canonicalPath.startsWith(canonicalBase)) return null
+
+        return try {
+            var totalRead = 0
+            val buffer = ByteArray(16 * 1024)
+            val input = contentResolver.openInputStream(uri) ?: return null
+            input.use { stream ->
+                java.io.FileOutputStream(tempFile).use { out ->
+                    while (true) {
+                        val read = stream.read(buffer)
+                        if (read == -1) break
+                        totalRead += read
+                        if (totalRead > maxSharedImageBytes || totalRead > remainingBytes) {
+                            return null
+                        }
+                        out.write(buffer, 0, read)
+                    }
+                }
+            }
+            if (totalRead <= 0) return null
+            val bytes = tempFile.readBytes()
+            val dataUrl = "data:$mimeType;base64," + android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+            org.json.JSONObject().apply {
+                put("name", safeSharedDisplayName(uri, mimeType, index))
+                put("type", mimeType)
+                put("size", bytes.size)
+                put("dataUrl", dataUrl)
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { if (tempFile.exists()) tempFile.delete() }
+        }
+    }
+
+    private fun handleShareIntent(incoming: Intent?) {
+        if (!shareTargetEnabled || incoming == null) return
+        val action = incoming.action ?: return
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+
+        val title = (incoming.getStringExtra(Intent.EXTRA_SUBJECT) ?: "").take(maxSharedTextChars)
+        val text = (incoming.getStringExtra(Intent.EXTRA_TEXT) ?: "").take(maxSharedTextChars)
+        val url = extractFirstHttpUrl(text)
+        val imageUris = readSharedImageUris(incoming)
+        clearShareIntent(incoming)
+
+        if (title.isBlank() && text.isBlank() && imageUris.isEmpty()) return
+
+        pendingSharePreparing = true
+        pendingSharePayloadJson = null
+        pendingShareTargetUrl = null
+        pendingShareAwaitingNavigation = false
+
+        Thread {
+            clearIncomingShareCache()
+            val filesArray = org.json.JSONArray()
+            var remaining = maxSharedTotalBytes
+            for ((idx, uri) in imageUris.withIndex()) {
+                if (activityDestroyed || remaining <= 0) break
+                val item = copySharedImageToPayload(uri, idx, remaining)
+                if (item != null) {
+                    remaining -= item.optInt("size", 0)
+                    filesArray.put(item)
+                }
+            }
+            val payload = org.json.JSONObject().apply {
+                put("title", title)
+                put("text", text)
+                put("url", url)
+                put("files", filesArray)
+            }
+            val hasPayload = title.isNotBlank() || text.isNotBlank() || filesArray.length() > 0
+            runOnUiThread {
+                pendingSharePreparing = false
+                if (activityDestroyed || !hasPayload || !::webView.isInitialized) return@runOnUiThread
+                val targetUrl = buildShareTargetUrl() ?: return@runOnUiThread
+                pendingSharePayloadJson = payload.toString()
+                pendingShareTargetUrl = targetUrl
+
+                val currentUrl = try { webView.url ?: "" } catch (_: Throwable) { "" }
+                val currentMatchesTarget = try {
+                    if (!hasRenderedContent || currentUrl.isBlank() || currentUrl == "about:blank" || isExternalHost(currentUrl)) {
+                        false
+                    } else {
+                        val cur = Uri.parse(currentUrl)
+                        val tgt = Uri.parse(targetUrl)
+                        val curPath = (cur.encodedPath ?: "/").trimEnd('/').ifEmpty { "/" }
+                        val tgtPath = (tgt.encodedPath ?: "/").trimEnd('/').ifEmpty { "/" }
+                        cur.host.equals(tgt.host, ignoreCase = true) && curPath == tgtPath
+                    }
+                } catch (_: Throwable) { false }
+
+                if (currentMatchesTarget) {
+                    pendingShareAwaitingNavigation = false
+                    dispatchPendingShareIfReady(currentUrl)
+                } else {
+                    pendingShareAwaitingNavigation = true
+                    try { webView.loadUrl(targetUrl) } catch (_: Throwable) {}
+                }
+            }
+        }.start()
+    }
+
+    private fun dispatchPendingShareIfReady(loadedUrl: String?) {
+        if (!shareTargetEnabled || pendingSharePreparing || !::webView.isInitialized) return
+        val payload = pendingSharePayloadJson ?: return
+        if (loadedUrl.isNullOrBlank() || loadedUrl == "about:blank") return
+        if (!loadedUrl.startsWith("http://", ignoreCase = true) && !loadedUrl.startsWith("https://", ignoreCase = true)) return
+        if (isExternalHost(loadedUrl)) return
+
+        val targetUrl = pendingShareTargetUrl
+        if (pendingShareAwaitingNavigation && targetUrl != null) {
+            val matchesTarget = try {
+                val cur = Uri.parse(loadedUrl)
+                val tgt = Uri.parse(targetUrl)
+                val curPath = (cur.encodedPath ?: "/").trimEnd('/').ifEmpty { "/" }
+                val tgtPath = (tgt.encodedPath ?: "/").trimEnd('/').ifEmpty { "/" }
+                cur.host.equals(tgt.host, ignoreCase = true) && curPath == tgtPath
+            } catch (_: Throwable) { false }
+            if (!matchesTarget) return
+        }
+
+        pendingSharePayloadJson = null
+        pendingShareTargetUrl = null
+        pendingShareAwaitingNavigation = false
+
+        val safeJson = payload
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        val js = "(function(){try{var d=$safeJson;window.__appductPendingShare=d;window.dispatchEvent(new CustomEvent('appduct:share-target',{detail:d}));}catch(e){}})();"
+        try { webView.evaluateJavascript(js, null) } catch (_: Throwable) {}
     }
 
     /**
@@ -1212,6 +1501,7 @@ class MainActivity : AppCompatActivity() {
                 injectMediaCaptureShim(view)
                 injectBackgroundAlertShim(view)
                 dispatchPushTokenToPage()
+                dispatchPendingShareIfReady(url)
                 try { CookieManager.getInstance().flush() } catch (_: Exception) {}
                 resetLandingRootHistoryIfNeeded(url)
                 dismissSplash()
@@ -3196,6 +3486,7 @@ class MainActivity : AppCompatActivity() {
         try { prewarmWebView?.destroy() } catch (_: Exception) {}
         prewarmWebView = null
         try { appUpdateManager?.unregisterListener(appUpdateListener) } catch (_: Throwable) {}
+        clearIncomingShareCache()
         %%KEEP_ALIVE_STOP%%
         super.onDestroy()
     }
