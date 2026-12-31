@@ -116,6 +116,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
                 %%TV_LAUNCHER%%
             </intent-filter>
+            %%SHARE_TARGET_FILTERS%%
         </activity>
         <provider
             android:name="androidx.core.content.FileProvider"
