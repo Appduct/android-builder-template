@@ -228,6 +228,20 @@ jobs:
           else
             TV_FEATURE=''; TV_BANNER=''; TV_LAUNCHER=''
           fi
+          SHARE_EF="$EF"
+          if [ -n "${GITHUB_EVENT_PATH:-}" ] && [ -f "$GITHUB_EVENT_PATH" ]; then
+            SHARE_EF="$(jq -r '.inputs.extra_features_json // "{}"' "$GITHUB_EVENT_PATH" 2>/dev/null || echo '{}')"
+          fi
+          SHARE_TARGET_ENABLED="$(jq_get "$SHARE_EF" '.share_target')"; [ "$SHARE_TARGET_ENABLED" = "true" ] || SHARE_TARGET_ENABLED="false"
+          SHARE_TARGET_PATH_RAW="$(jq_get "$SHARE_EF" '.share_target_path')"
+          SHARE_TARGET_PATH=""
+          # Incoming share intent filters are opt-in; never add broad media read permissions.
+          if [ "$SHARE_TARGET_ENABLED" = "true" ]; then
+            SHARE_TARGET_PATH="$(SHARE_TARGET_PATH_RAW="$SHARE_TARGET_PATH_RAW" python3 -c "import os,urllib.parse; p=os.environ.get('SHARE_TARGET_PATH_RAW','').strip(); base=p.split('?',1)[0].split('#',1)[0]; dec=urllib.parse.unquote(base); ok=bool(p) and len(p)<=200 and p.startswith('/') and not p.startswith('//') and chr(92) not in p and all(ord(c)>=32 and ord(c)!=127 and not c.isspace() and c not in '\x22\x27\x60<>' for c in p) and ':' not in base and ':' not in dec and '..' not in base.split('/') and '..' not in dec.split('/'); print(p if ok else '')")"
+            SHARE_TARGET_FILTERS='<intent-filter><action android:name="android.intent.action.SEND" /><category android:name="android.intent.category.DEFAULT" /><data android:mimeType="text/plain" /></intent-filter><intent-filter><action android:name="android.intent.action.SEND" /><category android:name="android.intent.category.DEFAULT" /><data android:mimeType="image/*" /></intent-filter><intent-filter><action android:name="android.intent.action.SEND_MULTIPLE" /><category android:name="android.intent.category.DEFAULT" /><data android:mimeType="image/*" /></intent-filter>'
+          else
+            SHARE_TARGET_FILTERS=''
+          fi
           ADMOB_APP_OPEN_ENABLED="$(jq_get "$EF" '.admob_app_open_enabled')"; [ -z "$ADMOB_APP_OPEN_ENABLED" ] && ADMOB_APP_OPEN_ENABLED="false"
           ADMOB_APP_OPEN_ID="$(jq_get "$EF" '.admob_app_open_id')"; [ -z "$ADMOB_APP_OPEN_ID" ] && ADMOB_APP_OPEN_ID="none"
           ADMOB_INTERSTITIAL_INTERVAL="$(jq_get "$EF" '.admob_interstitial_interval')"; [ -z "$ADMOB_INTERSTITIAL_INTERVAL" ] && ADMOB_INTERSTITIAL_INTERVAL="3"
@@ -318,6 +332,7 @@ jobs:
             PUSH_SERVICE="$PUSH_SERVICE" PUSH_INIT="$PUSH_INIT" python3 -c "import sys,os; p=sys.argv[1]; s=open(p,encoding='utf-8',errors='ignore').read(); s=s.replace('%%PUSH_SERVICE%%', os.environ.get('PUSH_SERVICE','')); s=s.replace('%%PUSH_INIT%%', os.environ.get('PUSH_INIT','')); open(p,'w',encoding='utf-8').write(s)" "$file"
             # Use python for safer replacement of the keep-alive blocks (avoid sed delimiter issues with quotes/angles)
             KEEP_ALIVE_PERMISSIONS="$KEEP_ALIVE_PERMISSIONS" KEEP_ALIVE_SERVICE="$KEEP_ALIVE_SERVICE" KEEP_ALIVE_START="$KEEP_ALIVE_START" KEEP_ALIVE_STOP="$KEEP_ALIVE_STOP" python3 -c "import sys,os; p=sys.argv[1]; s=open(p,encoding='utf-8',errors='ignore').read(); s=s.replace('%%KEEP_ALIVE_PERMISSIONS%%', os.environ.get('KEEP_ALIVE_PERMISSIONS','')); s=s.replace('%%KEEP_ALIVE_SERVICE%%', os.environ.get('KEEP_ALIVE_SERVICE','')); s=s.replace('%%KEEP_ALIVE_START%%', os.environ.get('KEEP_ALIVE_START','')); s=s.replace('%%KEEP_ALIVE_STOP%%', os.environ.get('KEEP_ALIVE_STOP','')); open(p,'w',encoding='utf-8').write(s)" "$file"
+            SHARE_TARGET_ENABLED="$SHARE_TARGET_ENABLED" SHARE_TARGET_PATH="$SHARE_TARGET_PATH" SHARE_TARGET_FILTERS="$SHARE_TARGET_FILTERS" python3 -c "import sys,os; p=sys.argv[1]; s=open(p,encoding='utf-8',errors='ignore').read(); s=s.replace('%%SHARE_TARGET_ENABLED%%', os.environ.get('SHARE_TARGET_ENABLED','false')); s=s.replace('%%SHARE_TARGET_PATH%%', os.environ.get('SHARE_TARGET_PATH','')); s=s.replace('%%SHARE_TARGET_FILTERS%%', os.environ.get('SHARE_TARGET_FILTERS','')); open(p,'w',encoding='utf-8').write(s)" "$file"
           done
           
           # Move source files to correct package directory
